@@ -653,6 +653,89 @@ def adopt_folder_tree() -> dict:
     return {"patients_adopted": patients_adopted, "visits_adopted": visits_adopted}
 
 
+# ---------------------------------------------------------------------------
+# Data-quality scan: folders "database creation" (list_patients() /
+# patient_db.rebuild_index(), both of which require patient.json to exist) can't
+# fully account for.
+# ---------------------------------------------------------------------------
+
+def find_data_quality_issues() -> list[dict]:
+    """
+    Walk every primary folder under each visit type's base dir DIRECTLY (unlike
+    list_patients(), which silently skips anything without a readable patient.json)
+    and report folders the real patient database can't get complete info from.
+
+    Returns a list of {"folder": Path, "visit_type": str, "issue": str, "detail": str},
+    sorted by folder path. `issue` is one of:
+      - "unparseable_name": folder name doesn't match the LastName_F_Type_LabID_MRN
+        convention (or the embedded type token doesn't match the base dir it's
+        in) -- adopt_folder_tree() can't recover ANY info from it, and it will
+        never appear in search until it's renamed or manually given a patient.json.
+      - "no_patient_json": name parses fine but there's still no patient.json --
+        normally adopt_folder_tree() fixes this at the next app startup, so seeing
+        it here usually means that failed (e.g. a read-only share).
+      - "corrupt_patient_json": patient.json exists but isn't valid JSON.
+      - "incomplete_patient_json": patient.json exists and parses, but is missing
+        core identity fields (adoption only ever recovers a first-name INITIAL
+        from the folder name, for example, never the full first name).
+    """
+    issues: list[dict] = []
+    for visit_type in VISIT_TYPES:
+        base = get_base_dir(visit_type)
+        if not base.is_dir():
+            continue
+        for entry in sorted(base.iterdir()):
+            if not entry.is_dir():
+                continue
+            parsed = _parse_primary_folder_name(entry.name)
+            if parsed is None or parsed["visit_type"] != visit_type:
+                issues.append({
+                    "folder": entry, "visit_type": visit_type, "issue": "unparseable_name",
+                    "detail": "Folder name doesn't match the LastName_F_Type_LabID_MRN "
+                              "convention -- none of this patient's info could be recovered.",
+                })
+                continue
+
+            pfile = entry / "patient.json"
+            if not pfile.exists():
+                issues.append({
+                    "folder": entry, "visit_type": visit_type, "issue": "no_patient_json",
+                    "detail": "No patient.json -- this patient won't appear in search.",
+                })
+                continue
+
+            try:
+                data = _read_json(pfile)
+            except (OSError, json.JSONDecodeError):
+                issues.append({
+                    "folder": entry, "visit_type": visit_type, "issue": "corrupt_patient_json",
+                    "detail": "patient.json exists but couldn't be read as valid JSON.",
+                })
+                continue
+
+            missing = []
+            if not data.get("mrn"):
+                missing.append("MRN")
+            if not data.get("last_name"):
+                missing.append("last name")
+            first_name = data.get("first_name") or ""
+            if not first_name:
+                missing.append("first name")
+            elif len(first_name) == 1:
+                missing.append("full first name (only an initial is on file)")
+            if not data.get("date_of_birth"):
+                missing.append("date of birth")
+
+            if missing:
+                issues.append({
+                    "folder": entry, "visit_type": visit_type, "issue": "incomplete_patient_json",
+                    "detail": "Missing: " + ", ".join(missing),
+                })
+
+    issues.sort(key=lambda i: str(i["folder"]).lower())
+    return issues
+
+
 def record_test_result(visit: VisitRecord, module_name: str, slug: str, display_name: str,
                         status: str, output_dir=None, output_files=None,
                         summary: Optional[dict] = None, error: Optional[str] = None) -> dict:

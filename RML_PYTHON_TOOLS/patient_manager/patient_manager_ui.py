@@ -46,6 +46,11 @@ import diagnosis_widgets
 VISIT_TYPE_LABELS = {"Clin": "Clinical", "Sport": "Sports Eval"}
 VISIT_TYPE_CODES = {v: k for k, v in VISIT_TYPE_LABELS.items()}
 
+# Kill switch for the "Tests to run" checklist in AddVisitDialog. Flip to True to
+# restore the ability to run analyses from the patient manager UI; a new visit can
+# still be created with no tests selected while this is False.
+TESTS_ENABLED = False
+
 
 class PatientManagerApp(tk.Tk):
     def __init__(self):
@@ -536,6 +541,7 @@ class AdminPage(ttk.Frame):
         self._build_diagnoses_tab()
         self._build_required_fields_tab()
         self._build_test_dependencies_tab()
+        self._build_data_quality_tab()
 
     # ----- Diagnoses tab -----
 
@@ -864,6 +870,89 @@ class AdminPage(ttk.Frame):
             for prereq in prereqs:
                 child = self.dep_summary_tree.insert(node, "end", text=self._dep_name_for_slug(prereq))
                 self._dep_tree_edges[child] = (slug, prereq)
+
+    # ----- Data Quality tab -----
+    # Surfaces folders patient_store.list_patients() (and therefore
+    # patient_db.rebuild_index()) silently SKIPS -- anything with no readable
+    # patient.json never shows up anywhere else in this app, so without this tab
+    # these people would be invisible with no indication they exist at all.
+
+    _ISSUE_LABELS = {
+        "unparseable_name": "Folder name not recognized",
+        "no_patient_json": "No patient.json",
+        "corrupt_patient_json": "patient.json unreadable",
+        "incomplete_patient_json": "Missing info",
+    }
+
+    def _build_data_quality_tab(self):
+        tab = ttk.Frame(self.nb, padding=12)
+        self.nb.add(tab, text="Data Quality")
+
+        ttk.Label(
+            tab,
+            text="Patient folders the database couldn't fully read when it was built --\n"
+                 "these are missing or unreadable patient.json data, so they may not show up\n"
+                 "in search at all. Fix the underlying folder/JSON, then Rescan.",
+            foreground="#666666",
+        ).pack(anchor="w", pady=(0, 8))
+
+        btn_row = ttk.Frame(tab)
+        btn_row.pack(fill="x", pady=(0, 6))
+        ttk.Button(btn_row, text="Rescan", command=self._refresh_data_quality).pack(side="left")
+        ttk.Button(btn_row, text="Open Folder", command=self._open_data_quality_folder).pack(side="left", padx=8)
+        self.dq_count_label = ttk.Label(btn_row, text="")
+        self.dq_count_label.pack(side="left", padx=8)
+
+        tree_frame = ttk.Frame(tab)
+        tree_frame.pack(fill="both", expand=True)
+        self.dq_tree = ttk.Treeview(
+            tree_frame, columns=("visit_type", "issue", "detail"), show="tree headings"
+        )
+        self.dq_tree.heading("#0", text="Folder")
+        self.dq_tree.heading("visit_type", text="Type")
+        self.dq_tree.heading("issue", text="Issue")
+        self.dq_tree.heading("detail", text="Detail")
+        self.dq_tree.column("#0", width=260)
+        self.dq_tree.column("visit_type", width=60, anchor="center")
+        self.dq_tree.column("issue", width=160)
+        self.dq_tree.column("detail", width=320)
+        dq_scrollbar = ttk.Scrollbar(tree_frame, orient="vertical", command=self.dq_tree.yview)
+        self.dq_tree.configure(yscrollcommand=dq_scrollbar.set)
+        self.dq_tree.pack(side="left", fill="both", expand=True)
+        dq_scrollbar.pack(side="right", fill="y")
+
+        self._dq_folders: dict[str, Path] = {}
+        self._refresh_data_quality()
+
+    def _refresh_data_quality(self):
+        self.dq_tree.delete(*self.dq_tree.get_children())
+        self._dq_folders = {}
+        try:
+            issues = patient_store.find_data_quality_issues()
+        except Exception as e:
+            messagebox.showerror("Scan failed", str(e))
+            return
+        for issue in issues:
+            item = self.dq_tree.insert(
+                "", "end", text=str(issue["folder"]),
+                values=(issue["visit_type"], self._ISSUE_LABELS.get(issue["issue"], issue["issue"]),
+                        issue["detail"]),
+            )
+            self._dq_folders[item] = issue["folder"]
+        self.dq_count_label.configure(
+            text=f"{len(issues)} issue(s)" if issues else "No issues found"
+        )
+
+    def _open_data_quality_folder(self):
+        sel = self.dq_tree.selection()
+        folder = self._dq_folders.get(sel[0]) if sel else None
+        if folder is None:
+            messagebox.showinfo("Open Folder", "Select a row above first.")
+            return
+        try:
+            os.startfile(folder)
+        except Exception as e:
+            messagebox.showerror("Could not open", f"{folder}\n\n{e}")
 
 
 # ---------------------------------------------------------------------------
@@ -1202,7 +1291,8 @@ class PatientDetailPage(ttk.Frame):
         actions = ttk.Frame(tab)
         actions.pack(fill="x", pady=(0, 10))
         ttk.Button(actions, text="+ Add Test to this Visit",
-                   command=lambda v=visit: self._add_visit(existing_visit=v)).pack(side="left")
+                   command=lambda v=visit: self._add_visit(existing_visit=v),
+                   state="normal" if TESTS_ENABLED else "disabled").pack(side="left")
         ttk.Button(actions, text="Open Visit Folder",
                    command=lambda v=visit: self._open_path(v.visit_dir)).pack(side="left", padx=8)
 
@@ -1330,16 +1420,30 @@ class AddVisitDialog(tk.Toplevel):
         checklist_frame = ttk.LabelFrame(self, text="Tests to run", padding=10)
         checklist_frame.pack(fill="both", expand=True, padx=10, pady=10)
 
+        if not TESTS_ENABLED:
+            ttk.Label(
+                checklist_frame,
+                text="Running tests is temporarily disabled.",
+                foreground="gray",
+            ).pack(anchor="w", pady=(0, 6))
+
         self.modules = analysis_registry.load_methods()
         self.check_vars: list[tk.BooleanVar] = []
+        checkbox_state = "normal" if TESTS_ENABLED else "disabled"
         for mod in self.modules:
             var = tk.BooleanVar(value=False)
-            ttk.Checkbutton(checklist_frame, text=mod.name(), variable=var).pack(anchor="w", pady=2)
+            ttk.Checkbutton(
+                checklist_frame, text=mod.name(), variable=var, state=checkbox_state
+            ).pack(anchor="w", pady=2)
             self.check_vars.append(var)
 
         btn_row = ttk.Frame(self)
         btn_row.pack(fill="x", padx=10, pady=10)
-        ttk.Button(btn_row, text="Start", command=self._start).pack(side="left")
+        # With tests disabled there's nothing a "Add Test to Visit" dialog (existing_visit
+        # set) can do, so only the "new visit" dialog keeps Start enabled -- it still needs
+        # to create the visit itself, just with no tests attached.
+        start_state = "normal" if (TESTS_ENABLED or self.existing_visit is None) else "disabled"
+        ttk.Button(btn_row, text="Start", command=self._start, state=start_state).pack(side="left")
         ttk.Button(btn_row, text="Cancel", command=self.destroy).pack(side="left", padx=8)
 
     def _on_type_change(self, _event=None):
@@ -1364,7 +1468,7 @@ class AddVisitDialog(tk.Toplevel):
 
     def _start(self):
         selected = [mod for mod, var in zip(self.modules, self.check_vars) if var.get()]
-        if not selected:
+        if not selected and TESTS_ENABLED:
             messagebox.showwarning("No tests selected", "Check at least one test to run, or Cancel.")
             return
 

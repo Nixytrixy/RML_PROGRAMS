@@ -430,6 +430,7 @@ def _run(context=None, inputs=None):
 
     # output base: strip trailing '_event'
     def out_base_for(ef: Path) -> str:
+        
         stem = ef.stem
         return stem[:-6] if stem.endswith("_event") else stem
 
