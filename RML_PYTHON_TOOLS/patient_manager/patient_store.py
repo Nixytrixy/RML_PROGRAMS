@@ -250,11 +250,44 @@ def _read_json(path: Path) -> dict:
 
 
 def _atomic_write_json(path: Path, data: dict) -> None:
+    _backup_before_overwrite(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------------------
+# Version control: before any patient.json/visit.json gets overwritten, copy its
+# current (pre-change) contents into a backup tree that mirrors the real folder
+# structure under a "_Backups" folder beside Clinical/Sports_Eval. Each change
+# gets its own timestamped copy there -- the backup folder never holds a live
+# mirror of the whole tree, only the dated history of edits per file.
+# ---------------------------------------------------------------------------
+
+_BACKUP_DIRNAME = "_Backups"
+
+
+def _backup_before_overwrite(path: Path) -> None:
+    if not path.exists():
+        return  # first-ever write -- nothing to preserve
+    root = get_root_dir()
+    if root is None:
+        return
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return  # not under the known patient-data root (e.g. the app's own config file)
+
+    backup_dir = root / _BACKUP_DIRNAME / rel.parent
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    dest = backup_dir / f"{path.stem}_{stamp}{path.suffix}"
+    try:
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, dest)
+    except OSError:
+        pass  # best-effort -- never block the real save over a backup failure
 
 
 # ---------------------------------------------------------------------------

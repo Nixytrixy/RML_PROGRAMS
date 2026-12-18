@@ -39,6 +39,62 @@ def preflight_fields(context=None):
     ]
 
 
+def _renamed_tail(name, underscores):
+    """The name a matched analog file is renamed to on copy -- everything after the
+    second-to-last underscore (matches main()'s own rule and MATLAB's
+    fname(under_ind(end-1)+1:end)). Markerless files use this same short name, so
+    it's also the key used to match an analog file against its markerless pair."""
+    return name[underscores[-2] + 1:]
+
+
+def _split_analog_files(analog_dir):
+    """Analog files that follow the Subject_..._Action_Trial naming convention
+    (>= 2 underscores) vs everything else. Files with fewer than two underscores
+    are plain "Test"/"Setup" captures -- never given to Theia for markerless
+    processing, so they're excluded here silently rather than flagged as an issue."""
+    keep_files, skip_files = [], []
+    for p in (q for q in analog_dir.rglob('*') if q.is_file()):
+        us = [i for i, c in enumerate(p.name) if c == '_']
+        (keep_files if len(us) >= 2 else skip_files).append(p)
+    return keep_files, skip_files
+
+
+def _find_markerless_without_analog(parent_dir, keep_files):
+    """Markerless (Theia) .c3d files under parent_dir with no analog capture to pair
+    with, matched by the analog file's renamed base name (case-insensitive) against
+    each markerless file's own base name. Files already under this run's own
+    Analog_data destination are excluded, so a re-run doesn't match a file against
+    the copy it made of itself last time."""
+    analog_stems = set()
+    for p in keep_files:
+        us = [i for i, c in enumerate(p.name) if c == '_']
+        analog_stems.add(Path(_renamed_tail(p.name, us)).stem.lower())
+
+    dest_root = parent_dir / 'Analog_data'
+    missing = []
+    for p in parent_dir.rglob('*.c3d'):
+        if not p.is_file() or dest_root in p.parents:
+            continue
+        if p.stem.lower() not in analog_stems:
+            missing.append(p)
+    missing.sort(key=lambda p: p.name.lower())
+    return missing
+
+
+def _confirm_missing_analog(missing):
+    """Single combined Skip-all/Cancel prompt for markerless files with no analog
+    match. Skip acknowledges the gap(s) and continues; Cancel aborts the whole run --
+    this is the one direction that actually indicates a real data gap, unlike an
+    analog Test/Setup file simply having no markerless counterpart by design."""
+    if not missing:
+        return True
+    print("Markerless files with no matching analog file (processing will continue unless cancelled):")
+    for p in missing:
+        print(f"  - {p.name}")
+    ans = input("Issue with the files above. [S]kip all or [C]ancel? ").lower()
+    return ans.startswith('s')
+
+
 def collect_inputs(context=None, parent=None, shared=None):
     """
     Runs after the up-front form: with both directories already known (from
@@ -60,28 +116,18 @@ def collect_inputs(context=None, parent=None, shared=None):
     if not parent_dir:
         return None
 
-    all_files = [p for p in analog_dir.rglob('*') if p.is_file()]
-    keep_files = []
-    skip_files = []
+    keep_files, _skip_files = _split_analog_files(analog_dir)
+
+    if not _confirm_missing_analog(_find_markerless_without_analog(parent_dir, keep_files)):
+        return None
+
     groups = {}  # underscore-count -> tokens, for prompting once per distinct pattern
-    for p in all_files:
+    for p in keep_files:
         us = [i for i, c in enumerate(p.name) if c == '_']
-        if len(us) < 2:
-            skip_files.append(p)
-            continue
-        keep_files.append(p)
         n = len(us)
         if n not in groups:
             name = p.name
             groups[n] = [name[:us[0]]] + [name[us[j - 1] + 1:us[j]] for j in range(1, len(us))]
-
-    if skip_files:
-        print("Files without at least two underscores (will be skipped unless cancelled):")
-        for p in skip_files:
-            print(f"  - {p.name}")
-        ans = input("Issue with the files above. [S]kip all or [C]ancel? ").lower()
-        if not ans.startswith('s'):
-            return None
 
     group_choices = {}
     for n, parts in sorted(groups.items()):
@@ -121,7 +167,9 @@ def main(context=None, inputs=None):
         parent_dir = _ask_dir('Select the parent directory of markerless c3d files', str(analog_dir))
         if not parent_dir:
             return make_run_result("cancelled") if context is not None else None
-        files = [p for p in analog_dir.rglob('*') if p.is_file()]
+        files, _skip_files = _split_analog_files(analog_dir)
+        if not _confirm_missing_analog(_find_markerless_without_analog(parent_dir, files)):
+            return make_run_result("cancelled") if context is not None else None
         group_choices = None
 
     dest_root = parent_dir / 'Analog_data'
@@ -134,11 +182,7 @@ def main(context=None, inputs=None):
         name = p.name
         us = [i for i, c in enumerate(name) if c == '_']
         if len(us) < 2:
-            if group_choices is not None:
-                continue  # already resolved to "skip" up front
-            ans = input(f"Issue with {name}. [S]kip or [C]ancel and start over? ").lower()
-            if ans.startswith('s'): continue
-            break
+            continue  # "Test"/"Setup"-style captures -- never paired with markerless data
 
         # tokens between underscores (up to the last underscore), like MATLAB's 'a'
         parts = [name[:us[0]]] + [name[us[j-1]+1:us[j]] for j in range(1, len(us))]
@@ -158,7 +202,7 @@ def main(context=None, inputs=None):
         # copy then rename to tail starting after the second-to-last underscore
         tmp = dest / name
         shutil.copy2(p, tmp)
-        new_name = name[us[-2] + 1:]  # matches MATLAB: fname(under_ind(end-1)+1:end)
+        new_name = _renamed_tail(name, us)  # matches MATLAB: fname(under_ind(end-1)+1:end)
         final_path = dest / new_name
         tmp.rename(final_path)
         output_files.append(final_path)
