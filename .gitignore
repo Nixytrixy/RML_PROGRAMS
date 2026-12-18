@@ -10,7 +10,6 @@
 __pycache__/
 *.pyc
 RML_PYTHON_TOOLS/patient_manager/build/
-RML_PYTHON_TOOLS/patient_manager/dist/
 *.zip
 
 # Precomputed pedobarograph norms -- Novel_Processing_23.py already detects
